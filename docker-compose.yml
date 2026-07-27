@@ -18,7 +18,7 @@ services:
 
     # Deliberately no `ports`. The backend is reachable only from `web` on the
     # internal network, so the admin API cannot be hit directly from outside.
-    port:
+    ports:
       - "8080"
 
     environment:
