@@ -1,0 +1,14 @@
+# Installed inside the image; copying the host's tree would be slow and can
+# carry platform-specific binaries.
+node_modules/
+
+dist/
+.vite/
+
+# VITE_API_BASE_URL comes from a build arg, not from a local env file.
+.env
+.env.*
+!.env.example
+
+Dockerfile
+.dockerignore

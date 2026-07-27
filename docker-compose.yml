@@ -1,0 +1,87 @@
+# One domain, two containers.
+#
+# `web` is the only thing that listens: it serves the dashboard and proxies
+# /api and /docs through to `backend`, which is not published at all. Because
+# everything arrives on one origin there is no CORS, and the OAuth redirect URI
+# is just a path on your domain.
+#
+#   cp .env.example .env   and fill it in, then:
+#   docker compose up -d --build
+
+services:
+  backend:
+    build:
+      context: ./backend
+      args:
+        VERSION: ${VERSION:-docker}
+    restart: unless-stopped
+
+    # Deliberately no `ports`. The backend is reachable only from `web` on the
+    # internal network, so the admin API cannot be hit directly from outside.
+    port:
+      - "8080"
+
+    environment:
+      APP_ENV: production
+      APP_ADDR: ":8080"
+      DATABASE_PATH: /data/uploader.db
+
+      # Empty by default: the dashboard is same-origin, so nothing cross-origin
+      # needs allowing. Set it in .env only for external browser clients such
+      # as an Obsidian plugin (app://obsidian.md) or a browser extension.
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      FRONTEND_URL: ${PUBLIC_URL}
+
+      # nginx sits in front, so the backend must be told whose
+      # X-Forwarded-For to believe. Without this, either every request looks
+      # like it came from the proxy, or a client could spoof its own address
+      # and walk past the login rate limit.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+
+      CLOUDREVE_BASE_URL: ${CLOUDREVE_BASE_URL}
+      CLOUDREVE_CLIENT_ID: ${CLOUDREVE_CLIENT_ID}
+      CLOUDREVE_CLIENT_SECRET: ${CLOUDREVE_CLIENT_SECRET}
+      # Must match the redirect URI registered on the Cloudreve OAuth client.
+      CLOUDREVE_REDIRECT_URI: ${PUBLIC_URL}/api/admin/cloudreve/callback
+      CLOUDREVE_SCOPES: ${CLOUDREVE_SCOPES:-openid profile offline_access Files.Write}
+
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH}
+      SESSION_SECRET: ${SESSION_SECRET}
+      SESSION_TTL: ${SESSION_TTL:-12h}
+
+      CLOUDREVE_UPLOAD_URI: ${CLOUDREVE_UPLOAD_URI:-cloudreve://my/myblog/Image}
+      CLOUDREVE_POLICY_ID: ${CLOUDREVE_POLICY_ID:-}
+      UPLOAD_MAX_SIZE_BYTES: ${UPLOAD_MAX_SIZE_BYTES:-33554432}
+      UPLOAD_FILENAME_STRATEGY: ${UPLOAD_FILENAME_STRATEGY:-hash}
+
+    volumes:
+      # The OAuth grant, the gallery and the API keys all live here. Lose this
+      # and you re-authorise from scratch.
+      - uploader-data:/data
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        # Same origin: the dashboard calls /api/... on whatever host served it,
+        # which is what makes one domain enough.
+        VITE_API_BASE_URL: ""
+    restart: unless-stopped
+
+    ports:
+      - "${HTTP_PORT:-8080}"
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  uploader-data:

@@ -1,0 +1,35 @@
+# Live reload for development: https://github.com/air-verse/air
+#
+# Two things differ from air's defaults and both are required here:
+#   - the main package is ./cmd/server, not the module root, which has no Go files
+#   - the built binary needs the .exe suffix to be executable on Windows
+#     (harmless on Linux and macOS, so one config works everywhere)
+
+root = "."
+tmp_dir = "tmp"
+
+[build]
+cmd = "go build -o ./tmp/main.exe ./cmd/server"
+entrypoint = "tmp/main.exe"
+
+include_ext = ["go", "tpl", "tmpl", "html"]
+exclude_dir = ["tmp", "data", "testdata"]
+exclude_regex = ["_test\\.go"]
+
+# Configuration is read once at boot, so a .env edit needs a restart to take
+# effect. Without this, changing a value appears to do nothing and you end up
+# debugging a process that is still running the old configuration.
+include_file = [".env"]
+
+# Editors often write a file twice; this collapses that into one rebuild.
+delay = 300
+stop_on_error = true
+send_interrupt = true
+kill_delay = 2000
+
+[log]
+time = true
+
+[misc]
+# Leave the compiled binary behind so a crash can be inspected after exit.
+clean_on_exit = false

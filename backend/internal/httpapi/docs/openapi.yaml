@@ -1,0 +1,708 @@
+openapi: 3.1.0
+
+info:
+  title: Simplify Cloudreve Uploader
+  version: "1.0.0"
+  description: |
+    Post an image, get a URL back.
+
+    This service wraps Cloudreve's upload flow behind one call. It holds a single
+    Cloudreve OAuth grant that it keeps refreshed on its own, so clients only
+    ever deal with a long-lived API key.
+
+    ## Two surfaces
+
+    - **`/api/v1`** is the machine-facing API, authenticated with an API key.
+      This is what a blog build script or an editor plugin calls.
+    - **`/api/admin`** backs the dashboard and is authenticated with an operator
+      session. You will not normally call it by hand.
+
+    ## Getting a key
+
+    Sign in to the dashboard, open **Settings → Upload keys**, and create one.
+    The secret is shown once and stored only as a hash, so copy it there and
+    then. Send it as `Authorization: Bearer <key>`, or as `X-API-Key` if your
+    client cannot set the first.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Upload
+    description: The endpoint this service exists for.
+  - name: Health
+    description: Liveness and readiness, for orchestrators and uptime checks.
+  - name: Session
+    description: Operator sign in for the dashboard.
+  - name: Cloudreve
+    description: Establishing and maintaining the Cloudreve authorisation.
+  - name: Gallery
+    description: The record of everything uploaded.
+  - name: Settings
+    description: Where files land and what is accepted.
+  - name: API keys
+    description: Credentials for the machine-facing API.
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /api/v1/upload:
+    post:
+      tags: [Upload]
+      summary: Upload an image
+      operationId: uploadImage
+      description: |
+        Accepts the image either as a multipart form field named `file`, or as a
+        raw binary request body. Returns the public URL.
+
+        If no content type is supplied, the body is sniffed, so a bare
+        `--data-binary` upload works.
+
+        The stored filename depends on the configured naming strategy. By
+        default a short random suffix is appended so two uploads of `photo.png`
+        cannot overwrite each other.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The image.
+                filename:
+                  type: string
+                  description: Overrides the name taken from the uploaded part.
+                  example: hero-shot.png
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      parameters:
+        - name: filename
+          in: query
+          required: false
+          description: Filename for a raw body upload. Ignored for multipart.
+          schema:
+            type: string
+            example: hero-shot.png
+        - name: X-File-Name
+          in: header
+          required: false
+          description: Alternative to the `filename` query parameter.
+          schema:
+            type: string
+      responses:
+        "201":
+          description: Stored. The `url` is ready to use.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Upload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: The file is larger than the configured limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                code: payload_too_large
+                message: file is 44040192 bytes, which exceeds the 33554432 byte limit
+        "415":
+          description: The content type is not in the allow list.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                code: unsupported_media_type
+                message: content type "application/pdf" is not allowed
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/UpstreamFailed"
+        "503":
+          $ref: "#/components/responses/NotConnected"
+
+  /api/v1/limits:
+    get:
+      tags: [Upload]
+      summary: Read the current limits
+      operationId: getLimits
+      description: Check the size cap and accepted types before sending a large body.
+      security:
+        - ApiKeyAuth: []
+      responses:
+        "200":
+          description: The limits in force right now.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  max_size_bytes: { type: integer, format: int64, example: 33554432 }
+                  allowed_mime:
+                    type: array
+                    items: { type: string }
+                    example: [image/jpeg, image/png, image/webp]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/health:
+    get:
+      tags: [Health]
+      summary: Liveness
+      operationId: getHealth
+      description: |
+        Reports only that the process is serving. It stays `200` even when
+        Cloudreve is unreachable, so an orchestrator will not restart the
+        container over an upstream outage.
+      security: []
+      responses:
+        "200":
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  version: { type: string, example: dev }
+
+  /api/v1/ready:
+    get:
+      tags: [Health]
+      summary: Readiness
+      operationId: getReady
+      description: Reports whether an upload would actually succeed right now.
+      security: []
+      responses:
+        "200":
+          description: Database reachable and Cloudreve authorised.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+              example:
+                status: ready
+                database: ok
+                cloudreve: ok
+                version: dev
+        "503":
+          description: Not ready. The body names which dependency is at fault.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+              example:
+                status: not_ready
+                database: ok
+                cloudreve: not_connected
+                version: dev
+
+  /api/admin/login:
+    post:
+      tags: [Session]
+      summary: Sign in
+      operationId: adminLogin
+      description: Rate limited per client address, because it is the one endpoint reachable without a credential.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, example: admin }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string, description: Send as a bearer token on admin endpoints. }
+                  expires_at: { type: string, format: date-time }
+                  username: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/admin/me:
+    get:
+      tags: [Session]
+      summary: Confirm the session is still valid
+      operationId: adminMe
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: The session is good.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  username: { type: string, example: admin }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/admin/cloudreve/status:
+    get:
+      tags: [Cloudreve]
+      summary: Connection state
+      operationId: cloudreveStatus
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Current state of the Cloudreve grant.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionStatus" }
+
+  /api/admin/cloudreve/authorize:
+    post:
+      tags: [Cloudreve]
+      summary: Start authorisation
+      operationId: cloudreveAuthorize
+      description: |
+        Returns the Cloudreve consent URL to open. The `state` and PKCE verifier
+        are persisted, so a restart between consent and callback does not
+        discard the authorisation.
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Open `authorize_url` in a browser.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authorize_url: { type: string, format: uri }
+                  state: { type: string }
+
+  /api/admin/cloudreve/callback:
+    get:
+      tags: [Cloudreve]
+      summary: OAuth redirect target
+      operationId: cloudreveCallback
+      description: |
+        Where Cloudreve sends the operator back to. Not called directly: it is
+        reached by a browser redirect, and the `state` parameter is what
+        authenticates it. Responds with a redirect to the dashboard carrying the
+        outcome.
+      security: []
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "302":
+          description: Redirect to the dashboard with `?cloudreve=connected|failed`.
+
+  /api/admin/cloudreve/refresh:
+    post:
+      tags: [Cloudreve]
+      summary: Force a token refresh
+      operationId: cloudreveRefresh
+      description: The service refreshes on its own; this is for verifying the path works.
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Refreshed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionStatus" }
+        "503":
+          $ref: "#/components/responses/NotConnected"
+
+  /api/admin/cloudreve:
+    delete:
+      tags: [Cloudreve]
+      summary: Disconnect
+      operationId: cloudreveDisconnect
+      description: Drops the grant. Uploads stop working until re-authorised.
+      security: [{ SessionAuth: [] }]
+      responses:
+        "204": { description: Disconnected. }
+
+  /api/admin/settings:
+    get:
+      tags: [Settings]
+      summary: Read the upload rules
+      operationId: getSettings
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Current rules.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+    patch:
+      tags: [Settings]
+      summary: Change the upload rules
+      operationId: updateSettings
+      description: Omitted fields keep their stored value.
+      security: [{ SessionAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Settings" }
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /api/admin/gallery:
+    get:
+      tags: [Gallery]
+      summary: List uploads
+      operationId: listGallery
+      description: Served from this service's own records, so it stays fast and works while Cloudreve is briefly unreachable.
+      security: [{ SessionAuth: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 24 } }
+        - { name: q, in: query, description: Filters on filename., schema: { type: string } }
+      responses:
+        "200":
+          description: One page of uploads.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Upload" }
+                  total: { type: integer }
+                  page: { type: integer }
+                  page_size: { type: integer }
+
+  /api/admin/gallery/stats:
+    get:
+      tags: [Gallery]
+      summary: Library counters
+      operationId: galleryStats
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Totals for the dashboard header.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_uploads: { type: integer }
+                  total_bytes: { type: integer, format: int64 }
+                  uploads_today: { type: integer }
+
+  /api/admin/gallery/{id}:
+    delete:
+      tags: [Gallery]
+      summary: Remove from the gallery
+      operationId: removeFromGallery
+      description: |
+        Removes the record only. The file stays in Cloudreve: this service is
+        deliberately unable to delete stored data.
+      security: [{ SessionAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Removed. }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/uploads:
+    post:
+      tags: [Upload]
+      summary: Upload from the dashboard
+      operationId: uploadFromDashboard
+      description: The same pipeline as the public endpoint, tagged with a different source.
+      security: [{ SessionAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "201":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "503":
+          $ref: "#/components/responses/NotConnected"
+
+  /api/admin/uploads/{id}/refresh-link:
+    post:
+      tags: [Upload]
+      summary: Re-mint a direct link
+      operationId: refreshUploadLink
+      description: For when a link stops resolving after a storage policy change.
+      security: [{ SessionAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: A fresh link.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/api-keys:
+    get:
+      tags: [API keys]
+      summary: List keys
+      operationId: listApiKeys
+      description: Secrets are never returned; only a recognisable prefix.
+      security: [{ SessionAuth: [] }]
+      responses:
+        "200":
+          description: Every key, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ApiKey" }
+    post:
+      tags: [API keys]
+      summary: Create a key
+      operationId: createApiKey
+      description: The `secret` is returned once and never again. Store it now.
+      security: [{ SessionAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64, example: blog build script }
+      responses:
+        "201":
+          description: Created. Copy the secret.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiKey"
+                  - type: object
+                    properties:
+                      secret:
+                        type: string
+                        description: Shown once. Only a hash is stored.
+                        example: scu_pYhaoUw1hKqxrudQneDiDiETsz3a488Wid1_DQMn9uM
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /api/admin/api-keys/{id}/revoke:
+    post:
+      tags: [API keys]
+      summary: Revoke a key
+      operationId: revokeApiKey
+      description: |
+        Stops the key working immediately while keeping its record, so you can
+        still see that it existed and when it was last used. Cannot be undone.
+      security: [{ SessionAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Revoked. }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/api-keys/{id}:
+    delete:
+      tags: [API keys]
+      summary: Delete a key
+      operationId: deleteApiKey
+      description: |
+        Removes the key and its history entirely. Prefer revoking if you want to
+        keep a record that the key once existed.
+      security: [{ SessionAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Deleted. }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: http
+      scheme: bearer
+      description: An upload key, created in the dashboard. Also accepted as `X-API-Key`.
+    SessionAuth:
+      type: http
+      scheme: bearer
+      description: The token returned by `POST /api/admin/login`.
+
+  schemas:
+    Upload:
+      type: object
+      description: One image that reached Cloudreve.
+      properties:
+        url:
+          type: string
+          format: uri
+          description: The public link. This is the point of the call.
+          example: https://drive.example.com/f/AbC123/photo-9d4a.png
+        id: { type: string, format: uuid }
+        file_name: { type: string, example: photo-9d4a.png }
+        uri:
+          type: string
+          description: Where it lives in Cloudreve.
+          example: cloudreve://my/myblog/Image/photo-9d4a.png
+        mime_type: { type: string, example: image/png }
+        size_bytes: { type: integer, format: int64, example: 284119 }
+        source:
+          type: string
+          enum: [api, web]
+          description: Whether it arrived through the API or the dashboard.
+        created_at: { type: string, format: date-time }
+
+    ConnectionStatus:
+      type: object
+      properties:
+        connected: { type: boolean }
+        account_label: { type: string, example: Alex <alex@example.com> }
+        access_expires: { type: string, format: date-time }
+        refresh_expires:
+          type: string
+          format: date-time
+          description: After this, someone must authorise again.
+        refresh_valid: { type: boolean }
+        updated_at: { type: string, format: date-time }
+
+    Settings:
+      type: object
+      properties:
+        base_uri:
+          type: string
+          description: The Cloudreve folder uploads are written to.
+          example: cloudreve://my/myblog/Image
+        policy_id:
+          type: string
+          description: Empty means the account's default storage policy.
+        max_size_bytes: { type: integer, format: int64, example: 33554432 }
+        allowed_mime:
+          type: array
+          description: Empty accepts any type.
+          items: { type: string }
+        filename_strategy:
+          type: string
+          enum: [original, hash, uuid]
+          description: |
+            `original` keeps the name exactly and can collide.
+            `hash` appends a short random suffix.
+            `uuid` replaces the name entirely.
+        date_subfolder:
+          type: boolean
+          description: Adds a `/YYYY/MM` folder under the destination.
+
+    ApiKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: blog build script }
+        key_prefix:
+          type: string
+          description: The visible start of the key, for recognising it in a list.
+          example: scu_pYhaoU
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+        revoked_at:
+          type: [string, "null"]
+          format: date-time
+          description: Non-null means the key no longer works.
+
+    Readiness:
+      type: object
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        database: { type: string, enum: [ok, unavailable] }
+        cloudreve:
+          type: string
+          enum: [ok, not_connected, authorisation_expired, unknown]
+        version: { type: string }
+
+    Error:
+      type: object
+      description: Every failure uses this shape, so clients can branch on `code`.
+      properties:
+        code:
+          type: string
+          description: Stable identifier. The message is not stable.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - payload_too_large
+            - unsupported_media_type
+            - rate_limited
+            - cloudreve_not_connected
+            - cloudreve_error
+            - internal_error
+        message: { type: string }
+        field:
+          type: string
+          description: Present on validation failures, naming the offending field.
+
+  responses:
+    BadRequest:
+      description: The request was malformed or failed validation.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing, invalid or revoked credentials.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: No such record.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many requests.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UpstreamFailed:
+      description: Cloudreve rejected the request.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotConnected:
+      description: |
+        This service is not authorised against Cloudreve, or the authorisation
+        expired. An operator must reconnect it from the dashboard.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
