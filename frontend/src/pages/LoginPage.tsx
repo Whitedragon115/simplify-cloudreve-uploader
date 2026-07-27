@@ -73,10 +73,6 @@ export function LoginPage() {
             {isSubmitting ? "Signing in" : "Sign in"}
           </button>
         </form>
-
-        <p className="signin__foot">
-          Credentials come from the backend's ADMIN_USERNAME and ADMIN_PASSWORD_HASH.
-        </p>
       </div>
     </main>
   );
