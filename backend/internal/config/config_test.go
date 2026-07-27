@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,8 +33,81 @@ func TestValidateBcryptHashCatchesTheEnvExpansionCorruption(t *testing.T) {
 		t.Fatal("a hash corrupted by .env variable expansion must be rejected at boot")
 	}
 	// The message has to point at the fix, or it is no better than a bad login.
-	if !strings.Contains(err.Error(), "single quotes") {
+	if !strings.Contains(err.Error(), "single-quote") {
 		t.Errorf("the error should explain the single-quote fix, got: %v", err)
+	}
+}
+
+// Platforms that interpolate env values need each $ escaped as $$, and not all
+// of them then perform the substitution, so both forms have to be accepted.
+func TestNormalizeBcryptHashAcceptsEscapedDollars(t *testing.T) {
+	escaped := "$$2a$$10$$maYKFECXambgSYfBJsl4seX5J/JdH4YgQNUzgrgRwdGWacBiN1cBu"
+
+	got := normalizeBcryptHash(escaped)
+	if got != goodHash {
+		t.Fatalf("normalizeBcryptHash(%q) = %q, want %q", escaped, got, goodHash)
+	}
+	if err := validateBcryptHash(got); err != nil {
+		t.Fatalf("a $$-escaped hash must be usable: %v", err)
+	}
+}
+
+func TestNormalizeBcryptHashLeavesACorrectHashAlone(t *testing.T) {
+	if got := normalizeBcryptHash(goodHash); got != goodHash {
+		t.Fatalf("a correct hash must pass through unchanged, got %q", got)
+	}
+}
+
+// The file form sidesteps every quoting and expansion rule.
+func TestReadSecretPrefersTheFileForm(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hash")
+	// A trailing newline is what every editor and `echo` leaves behind.
+	if err := os.WriteFile(path, []byte(goodHash+"\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+
+	t.Setenv("TEST_SECRET", "value-from-the-environment")
+	t.Setenv("TEST_SECRET_FILE", path)
+
+	got, err := readSecret("TEST_SECRET")
+	if err != nil {
+		t.Fatalf("readSecret: %v", err)
+	}
+	if got != goodHash {
+		t.Fatalf("readSecret = %q, want the file contents trimmed", got)
+	}
+}
+
+func TestReadSecretFallsBackToTheEnvironment(t *testing.T) {
+	t.Setenv("TEST_SECRET", goodHash)
+
+	got, err := readSecret("TEST_SECRET")
+	if err != nil {
+		t.Fatalf("readSecret: %v", err)
+	}
+	if got != goodHash {
+		t.Fatalf("readSecret = %q, want %q", got, goodHash)
+	}
+}
+
+func TestReadSecretReportsAMissingFile(t *testing.T) {
+	t.Setenv("TEST_SECRET_FILE", filepath.Join(t.TempDir(), "absent"))
+
+	if _, err := readSecret("TEST_SECRET"); err == nil {
+		t.Fatal("a missing secret file must fail loudly rather than fall back")
+	}
+}
+
+// The failure this whole guard exists for should say what to do about it.
+func TestTruncatedHashErrorExplainsVariableExpansion(t *testing.T) {
+	err := validateBcryptHash("$2a$10/JdH4YgQNUzgrgRwdGWacBiN1cBu")
+	if err == nil {
+		t.Fatal("a truncated hash must be rejected")
+	}
+	for _, want := range []string{"variable expansion", "$$2a$$10$$", "ADMIN_PASSWORD_HASH_FILE"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error should mention %q, got: %v", want, err)
+		}
 	}
 }
 

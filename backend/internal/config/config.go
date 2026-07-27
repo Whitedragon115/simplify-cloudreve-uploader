@@ -103,10 +103,14 @@ func Load() (*Config, error) {
 		FrontendURL:    strings.TrimRight(envOr("FRONTEND_URL", "http://localhost:5173"), "/"),
 	}
 
+	clientSecret, err := readSecret("CLOUDREVE_CLIENT_SECRET")
+	if err != nil {
+		return nil, err
+	}
 	cfg.Cloudreve = CloudreveConfig{
 		BaseURL:      strings.TrimRight(os.Getenv("CLOUDREVE_BASE_URL"), "/"),
 		ClientID:     os.Getenv("CLOUDREVE_CLIENT_ID"),
-		ClientSecret: os.Getenv("CLOUDREVE_CLIENT_SECRET"),
+		ClientSecret: clientSecret,
 		RedirectURI:  os.Getenv("CLOUDREVE_REDIRECT_URI"),
 		// Cloudreve scopes are PascalCase and dotted (Files.Write), alongside
 		// the standard OpenID ones. They must also be a subset of what the
@@ -115,7 +119,6 @@ func Load() (*Config, error) {
 		Scopes: splitList(envOr("CLOUDREVE_SCOPES", "openid profile offline_access Files.Write")),
 	}
 
-	var err error
 	if cfg.Cloudreve.Timeout, err = envDuration("CLOUDREVE_TIMEOUT", 60*time.Second); err != nil {
 		return nil, err
 	}
@@ -126,17 +129,25 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	adminHash, err := readSecret("ADMIN_PASSWORD_HASH")
+	if err != nil {
+		return nil, err
+	}
 	cfg.Admin = AdminConfig{
 		Username:     os.Getenv("ADMIN_USERNAME"),
-		PasswordHash: os.Getenv("ADMIN_PASSWORD_HASH"),
+		PasswordHash: normalizeBcryptHash(adminHash),
 	}
 
 	sessionTTL, err := envDuration("SESSION_TTL", 12*time.Hour)
 	if err != nil {
 		return nil, err
 	}
+	sessionSecret, err := readSecret("SESSION_SECRET")
+	if err != nil {
+		return nil, err
+	}
 	cfg.Session = SessionConfig{
-		Secret: []byte(os.Getenv("SESSION_SECRET")),
+		Secret: []byte(sessionSecret),
 		TTL:    sessionTTL,
 	}
 
@@ -221,17 +232,55 @@ func validateBcryptHash(hash string) error {
 	if bcryptHashPattern.MatchString(hash) {
 		return nil
 	}
+	if hash == "" {
+		return fmt.Errorf("config: ADMIN_PASSWORD_HASH is empty. " + hashHelp)
+	}
 	if !strings.HasPrefix(hash, "$2") {
 		return fmt.Errorf(
-			"config: ADMIN_PASSWORD_HASH is not a bcrypt hash (it should start with $2a$). "+
-				"If you pasted one into .env, wrap it in single quotes: ADMIN_PASSWORD_HASH='$2a$10$...' "+
-				"— unquoted and double-quoted values are variable-expanded, which corrupts the hash. "+
-				"Got %d characters starting with %q",
-			len(hash), firstRunes(hash, 4))
+			"config: ADMIN_PASSWORD_HASH is not a bcrypt hash, it should start with $2a$ but starts with %q. "+
+				hashHelp, firstRunes(hash, 4))
 	}
+	// Getting here almost always means the dollar signs were eaten: the value
+	// still looks bcrypt-ish but characters are missing, and no amount of
+	// re-reading recovers them.
 	return fmt.Errorf(
-		"config: ADMIN_PASSWORD_HASH is malformed; a bcrypt hash is exactly 60 characters, got %d. "+
-			"Regenerate it with: go run ./cmd/hashpassword \"your password\"", len(hash))
+		"config: ADMIN_PASSWORD_HASH is %d characters, but a bcrypt hash is exactly 60. "+
+			"Characters were most likely stripped by variable expansion, since the hash contains $ signs. "+
+			hashHelp, len(hash))
+}
+
+// hashHelp is appended to every hash failure. Each of these traps has cost real
+// debugging time, so the fix is spelled out rather than implied.
+const hashHelp = "Generate it with: go run ./cmd/hashpassword \"your password\". " +
+	"Then, depending on where you put it: " +
+	"in a .env read by the app, single-quote it — ADMIN_PASSWORD_HASH='$2a$10$...'; " +
+	"in a Docker Compose .env or a hosting panel that expands variables, double every dollar — " +
+	"ADMIN_PASSWORD_HASH=$$2a$$10$$...; " +
+	"or sidestep quoting entirely by writing the hash to a file and setting ADMIN_PASSWORD_HASH_FILE to its path."
+
+// normalizeBcryptHash collapses doubled dollar signs.
+//
+// Platforms that interpolate environment values need each $ escaped as $$, but
+// not all of them actually perform the substitution, so the app can receive
+// either form. A real bcrypt hash never contains an empty field, so "$$" is
+// unambiguously an escape rather than data.
+func normalizeBcryptHash(hash string) string {
+	return strings.ReplaceAll(hash, "$$", "$")
+}
+
+// readSecret reads a value from the environment, or from a file when
+// <KEY>_FILE is set. The file form is immune to every quoting and expansion
+// rule that env vars are subject to, and is how Docker and Kubernetes secrets
+// are normally mounted.
+func readSecret(key string) (string, error) {
+	if path := strings.TrimSpace(os.Getenv(key + "_FILE")); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("config: could not read %s_FILE at %s: %w", key, path, err)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	return os.Getenv(key), nil
 }
 
 // firstRunes returns a short prefix for error messages without risking a slice

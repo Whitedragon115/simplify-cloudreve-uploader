@@ -315,7 +315,24 @@ cd backend && go run ./cmd/hashpassword "your admin password"
 openssl rand -base64 48
 ```
 
-Keep both in **single quotes** in `.env`, for the reason described above.
+### The dollar-sign trap
+
+A bcrypt hash starts `$2a$10$`, and a `$` is what every config layer wants to
+expand. Pick the form that matches who reads your `.env`:
+
+| Where the value is read | Write it as |
+| --- | --- |
+| Plain `docker compose` (`.env` beside the compose file) | `ADMIN_PASSWORD_HASH='$2a$10$…'` — single quotes, no expansion |
+| A hosting panel that expands variables (Dokploy, Coolify, Portainer, Railway) | `ADMIN_PASSWORD_HASH=$$2a$$10$$…` — doubled, collapses back to one |
+| Anywhere, if you would rather not think about it | `ADMIN_PASSWORD_HASH_FILE=/run/secrets/admin_hash` |
+
+The backend accepts both the plain and the doubled form, and refuses to start on
+a corrupted one rather than letting it surface as a login that always fails.
+`SESSION_SECRET` and `CLOUDREVE_CLIENT_SECRET` support the same `_FILE` suffix.
+
+If startup says the hash is *"N characters, but a bcrypt hash is exactly 60"*,
+characters were stripped by expansion — no amount of re-reading recovers them,
+so switch to one of the forms above.
 
 **2. Register the redirect URI**
 
