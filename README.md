@@ -145,6 +145,20 @@ to add a client.
 Command line tools like `curl` are unaffected — CORS is a browser rule, not a
 server-side restriction on who may call the API.
 
+If the origin is already allowed and the error instead says a specific request
+*header* isn't permitted —
+
+> Request header field access-control-allow-origin is not allowed by
+> Access-Control-Allow-Headers in preflight response
+
+— that's a different problem: some HTTP clients send unusual headers on their
+preflight (Obsidian's has been observed sending `Access-Control-Allow-Origin`
+as a *request* header, which is normally response-only), and every such header
+has to be explicitly named on the server or the browser blocks the real request
+regardless of the origin being correct. This is already handled for the case
+above; if a different client hits a different header, it needs adding to
+`AllowHeaders` in `backend/internal/httpapi/router.go`.
+
 ---
 
 ## API reference

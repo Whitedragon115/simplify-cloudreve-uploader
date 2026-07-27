@@ -65,20 +65,7 @@ func New(d Deps) (*gin.Engine, error) {
 	// cross-origin request. Attaching the middleware anyway would panic, since
 	// an empty allow list is a configuration error to the CORS package.
 	if len(d.Config.AllowedOrigins) > 0 {
-		r.Use(cors.New(cors.Config{
-			AllowOrigins: d.Config.AllowedOrigins,
-			// Desktop editors and browser extensions call this API from origins
-			// like app://obsidian.md or chrome-extension://..., which the CORS
-			// package rejects as malformed unless their scheme is declared.
-			// Deriving them from the configured origins means adding such a
-			// client is a config change, not a code change.
-			CustomSchemas:    nonStandardSchemes(d.Config.AllowedOrigins),
-			AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-			AllowHeaders:     []string{"Authorization", "Content-Type", "X-API-Key", "X-File-Name", middleware.HeaderRequestID},
-			ExposeHeaders:    []string{middleware.HeaderRequestID},
-			AllowCredentials: false,
-			MaxAge:           12 * time.Hour,
-		}))
+		r.Use(cors.New(corsConfig(d.Config.AllowedOrigins)))
 		d.Logger.Info("cross-origin requests enabled", "origins", d.Config.AllowedOrigins)
 	} else {
 		d.Logger.Info("cross-origin requests disabled; serving the dashboard and API from one origin")
@@ -158,6 +145,36 @@ func New(d Deps) (*gin.Engine, error) {
 		response.Fail(c, http.StatusNotFound, response.CodeNotFound, "no such endpoint")
 	})
 	return r, nil
+}
+
+// corsConfig builds the CORS policy for the configured origins.
+func corsConfig(allowedOrigins []string) cors.Config {
+	return cors.Config{
+		AllowOrigins: allowedOrigins,
+		// Desktop editors and browser extensions call this API from origins
+		// like app://obsidian.md or chrome-extension://..., which the CORS
+		// package rejects as malformed unless their scheme is declared.
+		// Deriving them from the configured origins means adding such a
+		// client is a config change, not a code change.
+		CustomSchemas: nonStandardSchemes(allowedOrigins),
+		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		// This library answers every preflight with this exact list — it does
+		// not reflect back whatever the browser actually asked for — so any
+		// header a client's preflight requests has to be named here or the
+		// browser blocks the real request even though everything else about
+		// the response is correct. Access-Control-Allow-Origin is normally a
+		// response-only header, but some HTTP clients (observed: an Obsidian
+		// plugin) send it as a request header anyway; allowing it costs
+		// nothing; it does not grant the client any capability it didn't
+		// already have.
+		AllowHeaders: []string{
+			"Authorization", "Content-Type", "X-API-Key", "X-File-Name",
+			middleware.HeaderRequestID, "Access-Control-Allow-Origin",
+		},
+		ExposeHeaders:    []string{middleware.HeaderRequestID},
+		AllowCredentials: false,
+		MaxAge:           12 * time.Hour,
+	}
 }
 
 // nonStandardSchemes collects the scheme prefixes among the configured origins
